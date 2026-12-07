@@ -2,8 +2,24 @@
 
 All notable changes to this project will be documented in this file.
 
-This project adheres to [Semantic Versioning](https://semver.org/) once **1.0.0** is released.
-Prior to 1.0.0, minor version bumps may include breaking changes.
+---
+
+## 4.0.0
+
+- Rebuilt the library around declarative command specifications, scoped native
+  values, and typed decoding. Applications own execution and application errors.
+- Added `Parser::parse`, `try_parse`, and `try_parse_from`, with successful
+  informational outcomes and structured diagnostics.
+- Made automatic Cargo metadata and argument switch spellings explicit opt-ins.
+  Custom value parsers now produce the final typed value. Typed validators can
+  inspect the decoded command or argument fragment.
+- Defined option-value syntax, greedy positional consumption, fallback
+  precedence, and scope boundaries. Added an exactly-one group mode.
+- Added terminal-aware help and diagnostic rendering, and kept the core
+  dependency-free. Rust 1.74 remains the minimum supported version.
+
+This release replaces the v3 API. See the [README](README.md) for the v4 API and
+parsing rules.
 
 ---
 
