@@ -1,187 +1,185 @@
----
-name: Test, Release & (optional) Publish
+name: Release
 on:
   push:
     tags: [v*]
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing version tag to publish (e.g. v2.0.1)
+        description: Existing version tag (for example, v4.0.0)
         required: true
         type: string
+      mode:
+        description: Publication mode
+        type: choice
+        options: [dry-run, live, recover-main]
+        default: dry-run
+
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: crates-io-release
   cancel-in-progress: false
+
+permissions:
+  contents: read
+
 env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+  RELEASE_MODE: ${{ github.event_name == 'push' && 'live' || inputs.mode || 'dry-run' }}
+
 jobs:
-  test:
-    name: Test on stable
+  source:
+    runs-on: ubuntu-latest
+    outputs:
+      revision: ${{ steps.verify.outputs.revision }}
+      version: ${{ steps.verify.outputs.version }}
+      prerelease: ${{ steps.verify.outputs.prerelease }}
+      mode: ${{ steps.verify.outputs.mode }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify tag and workspace versions
+        id: verify
+        shell: bash
+        run: |
+          case "$RELEASE_MODE" in
+            dry-run|live|recover-main) ;;
+            *) echo "Invalid release mode."; exit 1 ;;
+          esac
+          revision=$(git rev-parse HEAD)
+          test "$revision" = "$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            test "$revision" = "$(git rev-parse --verify "${GITHUB_SHA}^{commit}")"
+          fi
+          version=${RELEASE_TAG#v}
+          test "$RELEASE_TAG" = "v$version"
+          cargo metadata --no-deps --format-version 1 | jq -e --arg version "$version" '
+            (.packages | map(.name) | sort) == ["rust-args-parser", "rust-args-parser-derive"]
+            and all(.packages[]; .version == $version)
+          '
+          prerelease=false
+          if [[ "${version%%+*}" == *-* ]]; then prerelease=true; fi
+          if [[ "$prerelease" == true && "$RELEASE_MODE" == recover-main ]]; then
+            echo "Recovery is for stable releases."
+            exit 1
+          fi
+          printf '%s\n' "revision=$revision" "version=$version" "prerelease=$prerelease" "mode=$RELEASE_MODE" >> "$GITHUB_OUTPUT"
+
+  ci:
+    needs: source
+    uses: ./.github/workflows/ci.yml
+    with:
+      revision: ${{ needs.source.outputs.revision }}
+
+  package:
+    needs: [source, ci]
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
+      - uses: actions/checkout@v6
         with:
-          ref: ${{ env.RELEASE_TAG }}
-      - name: Install Rust (stable)
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - name: Show Rust and Clippy versions
+          ref: ${{ needs.source.outputs.revision }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check both exact versions in the crates.io index
+        shell: bash
+        env:
+          VERSION: ${{ needs.source.outputs.version }}
         run: |
-          rustc -Vv
-          cargo clippy --version
-      - name: Cache cargo registry + build
-        uses: actions/cache@v5
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-
-      - name: Check formatting
-        run: cargo fmt --all --check
-      - name: Clippy
-        run: cargo clippy --locked --workspace --all-features --all-targets
-      - name: Build (lib + examples)
+          entry() {
+            curl --fail --silent --show-error --retry 3 "https://index.crates.io/ru/st/$1" |
+              jq -cs --arg crate "$1" --arg version "$VERSION" '
+                map(select(.name == $crate and .vers == $version))
+              '
+          }
+          derive=$(entry rust-args-parser-derive)
+          main=$(entry rust-args-parser)
+          if [[ "$main" != '[]' ]]; then
+            echo "rust-args-parser $VERSION is already in the index."
+            exit 1
+          fi
+          if [[ "$RELEASE_MODE" == recover-main ]]; then
+            checksum=$(jq -er 'select(length == 1 and .[0].yanked == false) | .[0].cksum' <<< "$derive")
+            archive="$RUNNER_TEMP/derive.crate"
+            crate="rust-args-parser-derive-$VERSION"
+            curl --fail --silent --show-error --retry 3 \
+              "https://static.crates.io/crates/rust-args-parser-derive/$crate.crate" --output "$archive"
+            printf '%s  %s\n' "$checksum" "$archive" | sha256sum --check
+            tar -xOzf "$archive" "$crate/.cargo_vcs_info.json" |
+              jq -e --arg revision "$(git rev-parse HEAD)" '
+                .git.sha1 == $revision and (.git.dirty // false | not) and .path_in_vcs == "derive"
+              '
+          elif [[ "$derive" != '[]' ]]; then
+            echo "rust-args-parser-derive $VERSION is already in the index. Use recover-main for a partial release."
+            exit 1
+          fi
+      - name: Package, inspect archives, and dry-run publish
+        shell: bash
+        env:
+          VERSION: ${{ needs.source.outputs.version }}
         run: |
-          cargo build --locked --lib --examples --verbose
-      - name: Test (lib + unit/integration)
-        run: |
-          cargo test --locked --workspace --all-features --all-targets --verbose
-          cargo test --locked --no-default-features --verbose
-  msrv:
-    name: Rust 1.74
+          cargo --version
+          if [[ "$RELEASE_MODE" == recover-main ]]; then
+            selection=(-p rust-args-parser)
+            crates=(rust-args-parser)
+          else
+            selection=(--workspace)
+            crates=(rust-args-parser rust-args-parser-derive)
+          fi
+          cargo package --locked --all-features "${selection[@]}"
+          for name in "${crates[@]}"; do
+            package="$name-$VERSION"
+            archive="target/package/$package.crate"
+            for file in README.md LICENSE-MIT LICENSE-APACHE; do
+              source="$file"
+              if [[ "$name" == rust-args-parser-derive ]]; then source="derive/$file"; fi
+              tar -xOf "$archive" "$package/$file" | cmp -s - "$source"
+            done
+          done
+          cargo publish --locked --all-features "${selection[@]}" --dry-run
+
+  publish:
+    needs: [source, package]
+    if: needs.source.outputs.mode != 'dry-run' && needs.source.outputs.prerelease == 'false'
     runs-on: ubuntu-latest
+    environment: crates-io
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
+      - uses: actions/checkout@v6
         with:
-          ref: ${{ env.RELEASE_TAG }}
-      - name: Install Rust (1.74)
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.74.0
-      - name: Test on MSRV
-        run: cargo test --locked --workspace --all-features --all-targets
+          ref: ${{ needs.source.outputs.revision }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify tag still points to the validated commit
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")"
+      - name: Publish with Cargo
+        shell: bash
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [[ "$RELEASE_MODE" == recover-main ]]; then
+            cargo publish --locked -p rust-args-parser --all-features
+          else
+            cargo publish --locked --workspace --all-features
+          fi
+
   release:
-    name: Create GitHub Release
-    needs: [test, msrv]
-    if: github.event_name == 'push'
+    needs: [source, package, publish]
+    if: >-
+      ${{ !cancelled() && needs.source.outputs.mode != 'dry-run' && needs.package.result == 'success' &&
+          (needs.source.outputs.prerelease == 'true' || needs.publish.result == 'success') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
+      - uses: actions/checkout@v6
         with:
-          ref: ${{ env.RELEASE_TAG }}
-      - name: Create GitHub Release (auto notes)
-        uses: softprops/action-gh-release@v3
+          ref: ${{ needs.source.outputs.revision }}
+          fetch-depth: 0
+      - name: Verify tag still points to the validated commit
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")"
+      - uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ env.RELEASE_TAG }}
-          name: ${{ env.RELEASE_TAG }}
           generate_release_notes: true
-          draft: false
-          prerelease: ${{ contains(env.RELEASE_TAG, '-') }}
-  publish-dry-run:
-    name: Cargo publish — dry run
-    needs: [test, msrv]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-        with:
-          ref: ${{ env.RELEASE_TAG }}
-          fetch-depth: 0  # need tags
-      - name: Install jq
-        run: |
-          sudo apt-get update && sudo apt-get install -y jq
-      - name: Install Rust (stable)
-        uses: dtolnay/rust-toolchain@stable
-      - name: Cache cargo registry + build
-        uses: actions/cache@v5
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-
-      - name: Read crate name & version
-        id: meta
-        run: |
-          JSON=$(cargo read-manifest --manifest-path Cargo.toml)
-          echo "name=$(echo "$JSON" | jq -r '.name')" >> "$GITHUB_OUTPUT"
-          echo "version=$(echo "$JSON" | jq -r '.version')" >> "$GITHUB_OUTPUT"
-      - name: Verify tag matches version
-        run: |
-          set -euo pipefail
-          EXPECTED="v${{ steps.meta.outputs.version }}"
-          if [[ "$RELEASE_TAG" != "$EXPECTED" ]]; then
-            echo "::error::Requested tag '$RELEASE_TAG' does not match crate version '$EXPECTED'."
-            exit 1
-          fi
-          if ! TAG_SHA=$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}"); then
-            echo "::error::Tag '$RELEASE_TAG' was not found in the checkout."
-            exit 1
-          fi
-          HEAD=$(git rev-parse HEAD)
-          echo "Checkout: $HEAD"
-          echo "Tag $RELEASE_TAG: $TAG_SHA"
-          if [[ "$HEAD" != "$TAG_SHA" ]]; then
-            echo "::error::Tag '$RELEASE_TAG' does not point to the checked-out commit."
-            exit 1
-          fi
-          echo "Tag check OK."
-      - name: Ensure version not already published (crates.io)
-        run: |
-          set -euo pipefail
-          NAME='${{ steps.meta.outputs.name }}'
-          VER='${{ steps.meta.outputs.version }}'
-          UA="${GITHUB_REPOSITORY}@${GITHUB_RUN_ID} (contact: ${GITHUB_ACTOR}@users.noreply.github.com)"
-          URL="https://crates.io/api/v1/crates/${NAME}/${VER}"
-          # Query version endpoint; expect 200 if exists, 404 if not
-          CODE=$(curl -sS -o /dev/null -w '%{http_code}' \
-            -H "Accept: application/json" \
-            -H "User-Agent: $UA" \
-            "$URL" || true)
-          case "$CODE" in
-            200)
-              echo "::error::Version $NAME@$VER already exists on crates.io"; exit 1 ;;
-            404)
-              echo "Version availability OK." ;;
-            403|429)
-              echo "::warning::crates.io returned $CODE (forbidden/rate limited). Skipping API probe; will rely on cargo publish --dry-run." ;;
-            *)
-              echo "::warning::Unexpected HTTP $CODE from crates.io; will rely on cargo publish --dry-run." ;;
-          esac
-      - name: Package crate
-        run: |
-          cargo package --locked
-      - name: Publish (dry-run)
-        run: |
-          cargo publish --locked --dry-run
-  publish-live:
-    name: Cargo publish — live (requires approval)
-    needs: publish-dry-run
-    # Only for stable tags (skip pre-releases like v1.2.0-rc1)
-    if: ${{ !contains(inputs.tag || github.ref_name, '-') }}
-    runs-on: ubuntu-latest
-    environment: crates-io
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-        with:
-          ref: ${{ env.RELEASE_TAG }}
-          fetch-depth: 0
-      - name: Install Rust (stable)
-        uses: dtolnay/rust-toolchain@stable
-      - name: Cargo publish
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: |-
-          cargo publish --locked
+          prerelease: ${{ needs.source.outputs.prerelease == 'true' }}
