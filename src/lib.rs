@@ -1,34 +1,26 @@
+#![doc = include_str!("../README.md")]
+#![forbid(unsafe_code)]
+
 mod error;
-pub use error::*;
-mod spec;
-pub use spec::*;
 mod matches;
-pub use matches::*;
 mod parse;
-mod validation;
-pub use parse::*;
+mod spec;
 
 #[cfg(feature = "help")]
 mod help;
-
-#[cfg(feature = "help")]
-pub use help::*;
-
 #[cfg(feature = "suggest")]
 mod suggest;
 
-#[cfg(feature = "suggest")]
-pub use suggest::*;
-
-pub mod util;
-pub use util::*;
+pub use error::{ColorChoice, Diagnostic, ErrorKind, Information, InformationKind, Outcome};
+pub use matches::{Matches, Source};
+pub use spec::{Argument, Command, GroupMode};
 
 #[cfg(feature = "derive")]
-pub mod derive_api;
+#[doc(hidden)]
+pub mod __derive;
 #[cfg(feature = "derive")]
-pub use derive_api::{Args, Parser, Subcommand};
+pub use __derive::{Args, Parser, Subcommand};
 #[cfg(feature = "derive")]
 pub use rust_args_parser_derive::{Args, Parser, Subcommand};
-
 #[cfg(feature = "derive")]
 extern crate self as rust_args_parser;

@@ -1,238 +1,230 @@
-use crate::util::strip_ansi_len;
-use crate::{CmdSpec, Env};
-use core::fmt::Write;
+use crate::spec::{Argument, Kind};
+use crate::{Command, Information};
+use std::fmt::Write;
+
+#[derive(Clone, Copy, Debug)]
+enum Style {
+    Usage,
+    Heading,
+    Executable,
+    Switch,
+    Positional,
+    Value,
+    Command,
+}
 
 #[cfg(feature = "color")]
-fn use_color(env: &Env) -> bool {
-    use crate::ColorMode;
-    use std::io::IsTerminal;
-
-    match env.color {
-        ColorMode::Always => true,
-        ColorMode::Never => false,
-        ColorMode::Auto => std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none(),
-    }
-}
-
-#[cfg(not(feature = "color"))]
-const fn use_color(_: &Env) -> bool {
-    false
-}
-
-fn paint(s: &str, prefix: &str, colored: bool) -> String {
-    if colored {
-        format!("{prefix}{s}\x1b[0m")
-    } else {
-        s.to_owned()
-    }
-}
-
-fn paint_title(s: &str, colored: bool) -> String {
-    paint(&format!("{s}:"), "\x1b[1m\x1b[4;37m", colored)
-}
-
-fn paint_section(s: &str, colored: bool) -> String {
-    paint(&format!("{s}:"), "\x1b[4;37m", colored)
-}
-
-fn paint_option(s: &str, colored: bool) -> String {
-    paint(s, "\x1b[0;94m", colored)
-}
-
-fn paint_positional(s: &str, colored: bool) -> String {
-    paint(s, "\x1b[0;93m", colored)
-}
-
-fn paint_metavar(s: &str, colored: bool) -> String {
-    paint(s, "\x1b[0;96m", colored)
-}
-
-fn paint_command(s: &str, colored: bool) -> String {
-    paint(s, "\x1b[0;95m", colored)
-}
-
-fn paint_bin(s: &str, colored: bool) -> String {
-    paint(s, "\x1b[0;97m\x1b[1m", colored)
-}
-
-#[must_use]
-pub fn render_help<Ctx: ?Sized>(env: &Env, cmd: &CmdSpec<'_, Ctx>) -> String {
-    render_help_with_path(env, &[cmd.get_name()], cmd)
-}
-
-fn print_usage<Ctx: ?Sized>(out_buf: &mut String, path: &[&str], cmd: &CmdSpec<'_, Ctx>, colored: bool) {
-    use crate::spec::PosCardinality;
-
-    let mut out = String::new();
-    let is_root = path.len() <= 1;
-    let _ = writeln!(out, "{}", paint_title("Usage", colored));
-    let bin_name = path.first().copied().unwrap_or_else(|| cmd.get_name());
-    let _ = write!(out, "  {}", paint_bin(bin_name, colored));
-    for command in path.iter().skip(1) {
-        let _ = write!(out, " {}", paint_command(command, colored));
-    }
-    if !cmd.get_opts().is_empty() || is_root {
-        let _ = write!(out, " {}", paint_option("[options]", colored));
-    }
-    if !cmd.get_subcommands().is_empty() {
-        let _ = write!(out, " {}", paint_command("<command>", colored));
-    }
-    for positional in cmd.get_positionals() {
-        let name = positional.get_name();
-        let (required, multiple) = match positional.get_cardinality() {
-            PosCardinality::One { .. } => (positional.is_required(), false),
-            PosCardinality::Many => (positional.is_required(), true),
-            PosCardinality::Range { min, max } => (min > 0, max > 1),
-        };
-        let token = if multiple { format!("{name}...") } else { name.to_owned() };
-        let label = if required { format!("<{token}>") } else { format!("[{token}]") };
-        let _ = write!(out, " {}", paint_positional(&label, colored));
-    }
-    let _ = writeln!(out_buf, "{out}\n");
-}
-
-/// Render help with **strict column alignment** based on the *longest* label in the section.
-#[allow(clippy::too_many_lines)]
-#[must_use]
-pub fn render_help_with_path<Ctx: ?Sized>(env: &Env, path: &[&str], cmd: &CmdSpec<'_, Ctx>) -> String {
-    let mut out = String::new();
-    if let Some(h) = cmd.get_help() {
-        let _ = writeln!(out, "{h}\n");
-    }
-
-    let colored = use_color(env);
-    print_usage(&mut out, path, cmd, colored);
-    let mut rows: Vec<(Vec<String>, Option<&str>, String)> = Vec::new();
-    let is_root = path.len() <= 1;
-
-    if env.auto_help {
-        rows.push((vec!["-h".into(), "--help".into()], None, String::from("Show this help and exit")));
-    }
-
-    if is_root {
-        if env.version.is_some() {
-            rows.push((vec!["-V".into(), "--version".into()], None, String::from("Show version and exit")));
-        }
-        if env.author.is_some() {
-            rows.push((vec!["-A".into(), "--author".into()], None, String::from("Show author and exit")));
+impl Style {
+    fn ansi(self) -> &'static str {
+        match self {
+            Self::Usage => "\x1b[1;4;37m",
+            Self::Heading => "\x1b[4;37m",
+            Self::Executable => "\x1b[1;97m",
+            Self::Switch => "\x1b[94m",
+            Self::Positional => "\x1b[93m",
+            Self::Value => "\x1b[96m",
+            Self::Command => "\x1b[95m",
         }
     }
+}
 
-    // User‑defined options
-    for o in cmd.get_opts() {
-        let mut lab = vec![];
-        let mut meta: Option<&str> = None;
-        if let Some(s) = o.get_short() {
-            lab.push(format!("-{s}"));
-        }
-        if let Some(l) = o.get_long() {
-            lab.push(format!("--{l}"));
-        }
-        if let Some(mv) = o.get_metavar() {
-            meta = Some(mv);
-        }
-        let mut desc: Vec<String> = vec![];
-        if let Some(h) = o.get_help() {
-            desc.push(h.to_string());
-        }
-        if let Some(env) = o.get_env() {
-            desc.push(format!("Env: {env}"));
-        }
-        if let Some(d) = o.get_default() {
-            desc.push(format!("Default: {d:?}"));
-        }
-        let desc = desc.join("; ");
-        rows.push((lab, meta, desc));
+#[derive(Debug, Default)]
+pub struct Text {
+    pub plain: String,
+    #[cfg(feature = "color")]
+    spans: Vec<(std::ops::Range<usize>, Style)>,
+}
+
+impl Text {
+    fn paint(&mut self, text: &str, style: Style) {
+        #[cfg(feature = "color")]
+        self.spans.push((self.plain.len()..self.plain.len() + text.len(), style));
+        #[cfg(not(feature = "color"))]
+        let _ = style;
+        self.plain.push_str(text);
     }
 
-    if !rows.is_empty() {
-        let _ = writeln!(out, "{}", paint_section("Options", colored));
-        let max_raw =
-            rows.iter().map(|(opts, pos, _)| opts.join(", ").len() + pos.map_or(0, |s| s.len() + 1)).max().unwrap_or(0);
-        let desc_col = 2 + max_raw + 2; // "  " + label + "  "
-        for (lab, pos, desc) in rows {
-            let mut painted = lab.into_iter().map(|s| paint_option(&s, colored)).collect::<Vec<String>>().join(", ");
-            if let Some(pos) = pos {
-                painted.push_str(format!(" {}", paint_metavar(pos, colored)).as_str());
+    fn append(&mut self, label: Self) {
+        #[cfg(feature = "color")]
+        self.spans.extend(label.spans.into_iter().map(|(range, style)| {
+            let offset = self.plain.len();
+            (range.start + offset..range.end + offset, style)
+        }));
+        self.plain.push_str(&label.plain);
+    }
+
+    #[cfg(feature = "color")]
+    pub fn colored(&self) -> String {
+        let mut out = String::with_capacity(self.plain.len());
+        let mut end = 0;
+        for (range, style) in &self.spans {
+            out.push_str(&self.plain[end..range.start]);
+            out.push_str(style.ansi());
+            out.push_str(&self.plain[range.clone()]);
+            out.push_str("\x1b[0m");
+            end = range.end;
+        }
+        out.push_str(&self.plain[end..]);
+        out
+    }
+}
+
+pub fn render(command: &Command, path: &str) -> Information {
+    let mut out = Text::default();
+    if !command.description.is_empty() {
+        let _ = writeln!(out.plain, "{}\n", command.description);
+    }
+    out.paint("Usage:", Style::Usage);
+    // Validated command names contain no spaces. The path uses canonical names.
+    for (index, name) in path.split(' ').enumerate() {
+        out.plain.push(' ');
+        out.paint(name, if index == 0 { Style::Executable } else { Style::Command });
+    }
+
+    let switches = command.arguments.iter().filter(|arg| !matches!(arg.kind, Kind::Positional { .. }));
+    let cli_required = |arg: &Argument| arg.min > 0 && arg.env.is_none() && arg.default.is_none();
+    if command.builtins().next().is_some() || switches.clone().any(|arg| !cli_required(arg)) {
+        out.plain.push(' ');
+        out.paint("[options]", Style::Switch);
+    }
+    for arg in switches.clone().filter(|arg| cli_required(arg)) {
+        out.plain.push(' ');
+        out.append(option_label(arg, false));
+    }
+    for arg in &command.arguments {
+        if let Kind::Positional { max } = arg.kind {
+            let name = arg.value_name.as_deref().unwrap_or(&arg.id);
+            let many = if max == Some(1) { "" } else { "..." };
+            let (left, right) = if arg.min == 0 { ('[', ']') } else { ('<', '>') };
+            out.plain.push(' ');
+            out.paint(&format!("{left}{name}{many}{right}"), Style::Positional);
+        }
+    }
+    if !command.children.is_empty() {
+        let label = if command.require_child { "<command>" } else { "[command]" };
+        out.plain.push(' ');
+        out.paint(label, Style::Command);
+    }
+    out.plain.push('\n');
+
+    section(
+        &mut out,
+        "Options:",
+        switches.map(|arg| (option_label(arg, true), details(arg))).chain(command.builtins().map(|b| {
+            let mut label = Text::default();
+            switch_names(&mut label, Some(b.short), Some(b.long));
+            (label, format!("Show {}", b.long))
+        })),
+    );
+    section(
+        &mut out,
+        "Arguments:",
+        command
+            .arguments
+            .iter()
+            .filter(|arg| matches!(arg.kind, Kind::Positional { .. }))
+            .map(|arg| (label(arg.value_name.as_deref().unwrap_or(&arg.id), Style::Positional), details(arg))),
+    );
+    section(
+        &mut out,
+        "Commands:",
+        command.children.iter().map(|child| {
+            let mut label = label(&child.name, Style::Command);
+            for alias in &child.aliases {
+                label.plain.push_str(", ");
+                label.paint(alias, Style::Command);
             }
-            let raw = strip_ansi_len(&painted);
-            let pad = max_raw + (painted.len() - raw);
-            let _ = write!(out, "  {painted:pad$}  ");
-            wrap_after(&mut out, &desc, desc_col, env.wrap_cols);
-        }
-    }
-    // Arguments
-    if !cmd.get_positionals().is_empty() {
-        let _ = writeln!(out, "\n{}", paint_section("Arguments", colored));
-        let mut prow_labels: Vec<(String, usize, String)> = Vec::new();
-        let mut max_raw = 0usize;
-        for p in cmd.get_positionals() {
-            let lab = paint_positional(p.get_name(), colored);
-            let raw = strip_ansi_len(&lab);
-            max_raw = max_raw.max(raw);
-            prow_labels.push((lab, raw, p.get_help().unwrap_or("").to_string()));
-        }
-        let desc_col = 2 + max_raw + 2;
-        for (lab, raw, desc) in prow_labels {
-            let pad = max_raw + (lab.len() - raw);
-            let _ = write!(out, "  {lab:pad$}  ");
-            wrap_after(&mut out, &desc, desc_col, env.wrap_cols);
-        }
-    }
-    // Commands
-    if !cmd.get_subcommands().is_empty() {
-        let _ = writeln!(out, "\n{}", paint_section("Commands", colored));
-        let mut crow_labels: Vec<(String, usize, String)> = Vec::new();
-        let mut max_raw = 0usize;
-        for sc in cmd.get_subcommands() {
-            let name = sc.get_name();
-            let mut lab = vec![paint_command(name, colored)];
-            for alias in sc.get_aliases() {
-                lab.push(paint_command(alias, colored));
-            }
-            let lab = lab.join(", ");
-            let raw = strip_ansi_len(&lab);
-            max_raw = max_raw.max(raw);
-            crow_labels.push((lab, raw, sc.get_help().unwrap_or("").to_string()));
-        }
-        let desc_col = 2 + max_raw + 2;
-        for (lab, raw, desc) in crow_labels {
-            let pad = max_raw + (lab.len() - raw);
-            let _ = write!(out, "  {lab:pad$}  ");
-            wrap_after(&mut out, &desc, desc_col, env.wrap_cols);
-        }
-    }
-    out
+            (label, child.description.lines().next().unwrap_or_default().into())
+        }),
+    );
+    section(
+        &mut out,
+        "Groups:",
+        command.groups.iter().map(|(name, mode)| {
+            let members = command
+                .arguments
+                .iter()
+                .filter(|arg| arg.group.as_ref() == Some(name))
+                .map(Argument::spelling)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mode = match mode {
+                crate::GroupMode::Exclusive => "At most one",
+                crate::GroupMode::Required => "At least one",
+                crate::GroupMode::ExactlyOne => "Exactly one",
+            };
+            (label(name, Style::Heading), format!("{mode} of {members}"))
+        }),
+    );
+    Information::help(out)
 }
 
-/// Wrap `text` after the already‑printed label. Subsequent lines start at `start_col`.
-fn wrap_after(out: &mut String, text: &str, start_col: usize, wrap: usize) {
-    if text.is_empty() {
-        let _ = writeln!(out);
-        return;
-    }
-    if wrap == 0 {
-        let _ = writeln!(out, "{text}");
-        return;
-    }
-    let mut col = start_col;
-    let mut first = true;
-    for word in text.split_whitespace() {
-        let wlen = word.len();
-        let add = usize::from(!first);
-        if col + add + wlen > wrap && col > start_col {
-            let _ = writeln!(out);
-            let _ = write!(out, "{}", " ".repeat(start_col));
-            col = start_col;
-            first = true;
+fn label(text: &str, style: Style) -> Text {
+    let mut label = Text::default();
+    label.paint(text, style);
+    label
+}
+
+fn section(out: &mut Text, title: &str, rows: impl Iterator<Item = (Text, String)>) {
+    let rows: Vec<_> = rows.map(|(label, text)| (label.plain.chars().count(), label, text)).collect();
+    if let Some(width) = rows.iter().map(|(len, _, _)| *len).max() {
+        out.plain.push('\n');
+        out.paint(title, Style::Heading);
+        out.plain.push('\n');
+        for (len, label, text) in rows {
+            out.plain.push_str("  ");
+            out.append(label);
+            if !text.is_empty() {
+                let _ = write!(out.plain, "{:pad$}{text}", "", pad = width - len + 2);
+            }
+            out.plain.push('\n');
         }
-        if !first {
-            let _ = write!(out, " ");
-            col += 1;
-        }
-        let _ = write!(out, "{word}");
-        col += wlen;
-        first = false;
     }
-    let _ = writeln!(out);
+}
+
+fn switch_names(label: &mut Text, short: Option<char>, long: Option<&str>) {
+    if let Some(short) = short {
+        label.paint(&format!("-{short}"), Style::Switch);
+        if long.is_some() {
+            label.plain.push_str(", ");
+        }
+    }
+    if let Some(long) = long {
+        label.paint(&format!("--{long}"), Style::Switch);
+    }
+}
+
+fn option_label(arg: &Argument, show_both: bool) -> Text {
+    let mut label = Text::default();
+    let short = if show_both || arg.long.is_none() { arg.short } else { None };
+    switch_names(&mut label, short, arg.long.as_deref());
+    if let Kind::Option { repeat } = arg.kind {
+        let name = arg.value_name.as_deref().unwrap_or("VALUE");
+        label.plain.push(' ');
+        label.paint(&format!("<{name}>"), Style::Value);
+        if repeat {
+            label.plain.push_str("...");
+        }
+    }
+    label
+}
+
+fn details(arg: &Argument) -> String {
+    let mut text = arg.help.clone();
+    if arg.min > 0 {
+        let _ = write!(text, " [required]");
+    }
+    if let Kind::Positional { max } = arg.kind {
+        if arg.min > 1 || max.is_some_and(|max| max > 1) {
+            let upper = max.map_or_else(|| "unbounded".into(), |max| max.to_string());
+            let _ = write!(text, " [count: {}..={upper}]", arg.min);
+        }
+    }
+    if let Some(env) = &arg.env {
+        let _ = write!(text, " [env: {env}]");
+    }
+    if let Some(default) = &arg.default {
+        let _ = write!(text, " [default: {default:?}]");
+    }
+    text.trim_start().into()
 }

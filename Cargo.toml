@@ -1,7 +1,7 @@
 [package]
 name = "rust-args-parser"
-version = "3.0.0"
-description = "Tiny, fast, callback-based CLI argument parser for Rust"
+version = "4.0.0"
+description = "Lightweight declarative and strongly typed CLI argument parsing"
 rust-version = "1.74"
 edition = "2021"
 homepage = "https://github.com/milchinskiy/rust-args-parser"
@@ -11,6 +11,9 @@ readme = "README.md"
 keywords = ["cli", "command-line", "args", "parser"]
 categories = ["command-line-interface"]
 license = "MIT OR Apache-2.0"
+
+[package.metadata.docs.rs]
+all-features = true
 
 [lints.clippy]
 pedantic = "warn"
@@ -29,13 +32,13 @@ resolver = "2"
 
 [features]
 default = ["help", "suggest", "color"]
-help = []                              # help renderer (wrapping, sections, optional colors)
-suggest = []                           # did-you-mean distance util
-color = []
-derive = ["dep:rust-args-parser-derive"] # Derive macros and typed event bindings
+help = []                              # Built-in help generation
+suggest = []                           # Suggestions for unknown switches and commands
+color = []                             # Terminal-aware diagnostic and help color
+derive = ["dep:rust-args-parser-derive"] # Declarative derives and typed decoding
 
 [dependencies]
-rust-args-parser-derive = { path = "derive", version = "0.2.0", optional = true }
+rust-args-parser-derive = { path = "derive", version = "=4.0.0", optional = true }
 
 [[example]]
 name = "derive_basic"

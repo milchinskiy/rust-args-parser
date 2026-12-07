@@ -1,582 +1,371 @@
-use std::ffi::{OsStr, OsString};
+use crate::{Diagnostic, ErrorKind, InformationKind, Matches, Outcome};
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::fmt::Write;
 
-/// Color mode for help rendering.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ColorMode {
-    Auto,
-    Always,
-    Never,
-}
-
-/// Global environment for a parse/render session.
 #[derive(Clone, Copy, Debug)]
-pub struct Env {
-    /// Wrap columns for help. `0` means no wrapping.
-    pub wrap_cols: usize,
-    /// Whether to colorize help (honors `NO_COLOR` when `color` feature is enabled).
-    pub color: ColorMode,
-    /// Whether to compute suggestions on errors (if enabled).
-    pub suggest: bool,
-    /// Built-ins
-    pub auto_help: bool,
-    pub version: Option<&'static str>,
-    pub author: Option<&'static str>,
-}
-impl Default for Env {
-    fn default() -> Self {
-        Self { wrap_cols: 0, color: ColorMode::Auto, suggest: true, auto_help: true, version: None, author: None }
-    }
+pub enum Kind {
+    Flag,
+    Option { repeat: bool },
+    Positional { max: Option<usize> },
 }
 
-/// Whether an option may be repeated.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Repeat {
-    Single,
-    Many,
+/// A flag, value-taking switch, or positional argument.
+#[derive(Debug)]
+#[must_use]
+pub struct Argument {
+    pub(crate) id: String,
+    pub(crate) kind: Kind,
+    pub(crate) short: Option<char>,
+    pub(crate) long: Option<String>,
+    pub(crate) min: usize,
+    pub(crate) help: String,
+    pub(crate) value_name: Option<String>,
+    pub(crate) env: Option<String>,
+    pub(crate) default: Option<OsString>,
+    pub(crate) group: Option<String>,
 }
 
-/// Group rule (applies to a set of options sharing the same group name).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GroupMode {
-    Xor,
-    ReqOne,
-}
-
-/// Provenance of a value in `Matches`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Source {
-    Cli,
-    Env,
-    Default,
-}
-
-/// User-pluggable validator for a single value (OsStr-based, cross-platform).
-///
-/// The validator is expected to return a human-readable error message on failure.
-/// If you want to propagate a typed error, use `validator_try(...)`.
-pub type ValueValidatorFn<'a> = dyn Fn(&OsStr) -> crate::Result<()> + 'a;
-
-/// Command-level validator that can inspect the final `Matches`.
-pub type CmdValidatorFn<'a> = dyn Fn(&crate::Matches) -> crate::Result<()> + 'a;
-
-/// Command handler (executed for the **leaf** command after callbacks).
-pub type CmdHandlerFn<'a, Ctx> = dyn Fn(&crate::Matches, &mut Ctx) -> crate::Result<()> + 'a;
-
-/// Callback to apply a value/flag into user context.
-pub type OnValueFn<'a, Ctx> = dyn Fn(&OsStr, &mut Ctx) -> crate::Result<()> + 'a;
-pub type OnFlagFn<'a, Ctx> = dyn Fn(&mut Ctx) -> crate::Result<()> + 'a;
-
-/// Option (flag or value-bearing).
-pub struct OptSpec<'a, Ctx: ?Sized> {
-    name: &'a str,
-    short: Option<char>,
-    long: Option<&'a str>,
-    metavar: Option<&'a str>,
-    help: Option<&'a str>,
-    env: Option<&'a str>,
-    default: Option<OsString>,
-    group: Option<&'a str>,
-    repeat: Repeat,
-    takes_value: bool,
-    on_value: Option<Box<OnValueFn<'a, Ctx>>>, // value setter
-    on_flag: Option<Box<OnFlagFn<'a, Ctx>>>,   // flag setter
-    validator: Option<Box<ValueValidatorFn<'a>>>,
-}
-
-impl<'a, Ctx: ?Sized> OptSpec<'a, Ctx> {
-    /// Create a **flag** option. Other fields are set via builder methods.
-    pub fn flag<F>(name: &'a str, cb: F) -> Self
-    where
-        F: Fn(&mut Ctx) + 'a,
-    {
+impl Argument {
+    fn new(id: impl Into<String>, kind: Kind, min: usize) -> Self {
         Self {
-            name,
+            id: id.into(),
+            kind,
             short: None,
             long: None,
-            metavar: None,
-            help: None,
+            min,
+            help: String::new(),
+            value_name: None,
             env: None,
             default: None,
             group: None,
-            repeat: Repeat::Single,
-            takes_value: false,
-            on_value: None,
-            on_flag: Some(Box::new(move |ctx| {
-                cb(ctx);
-                Ok(())
-            })),
-            validator: None,
         }
     }
 
-    /// Create a **flag** option with a fallible callback.
-    pub fn flag_try<F, E>(name: &'a str, cb: F) -> Self
-    where
-        F: Fn(&mut Ctx) -> core::result::Result<(), E> + 'a,
-        E: std::error::Error + Send + Sync + 'static,
-    {
-        Self {
-            name,
-            short: None,
-            long: None,
-            metavar: None,
-            help: None,
-            env: None,
-            default: None,
-            group: None,
-            repeat: Repeat::Single,
-            takes_value: false,
-            on_value: None,
-            on_flag: Some(Box::new(move |ctx| cb(ctx).map_err(crate::Error::user))),
-            validator: None,
-        }
+    /// A switch that records presence and occurrence count.
+    pub fn flag(id: impl Into<String>) -> Self {
+        Self::new(id, Kind::Flag, 0)
     }
 
-    /// Create a **value** option. Other fields are set via builder methods.
-    pub fn value<F>(name: &'a str, cb: F) -> Self
-    where
-        F: Fn(&OsStr, &mut Ctx) + 'a,
-    {
-        Self {
-            name,
-            short: None,
-            long: None,
-            metavar: None,
-            help: None,
-            env: None,
-            default: None,
-            group: None,
-            repeat: Repeat::Single,
-            takes_value: true,
-            on_value: Some(Box::new(move |v, ctx| {
-                cb(v, ctx);
-                Ok(())
-            })),
-            on_flag: None,
-            validator: None,
-        }
+    /// A switch taking one value per occurrence. The last occurrence wins.
+    pub fn option(id: impl Into<String>) -> Self {
+        Self::new(id, Kind::Option { repeat: false }, 0)
     }
 
-    /// Create a **value** option with a fallible callback.
-    pub fn value_try<F, E>(name: &'a str, cb: F) -> Self
-    where
-        F: Fn(&OsStr, &mut Ctx) -> core::result::Result<(), E> + 'a,
-        E: std::error::Error + Send + Sync + 'static,
-    {
-        Self {
-            name,
-            short: None,
-            long: None,
-            metavar: None,
-            help: None,
-            env: None,
-            default: None,
-            group: None,
-            repeat: Repeat::Single,
-            takes_value: true,
-            on_value: Some(Box::new(move |v, ctx| cb(v, ctx).map_err(crate::Error::user))),
-            on_flag: None,
-            validator: None,
-        }
+    /// A switch collecting one value per occurrence, in input order.
+    pub fn repeated(id: impl Into<String>) -> Self {
+        Self::new(id, Kind::Option { repeat: true }, 0)
     }
 
-    // --- builders ---
-    #[must_use]
-    pub fn short(mut self, s: char) -> Self {
-        self.short = Some(s);
-        self
+    /// A positional with an inclusive minimum and optional maximum.
+    pub fn positional(id: impl Into<String>, min: usize, max: Option<usize>) -> Self {
+        Self::new(id, Kind::Positional { max }, min)
     }
-    #[must_use]
-    pub fn long(mut self, l: &'a str) -> Self {
-        self.long = Some(l);
-        self
-    }
-    #[must_use]
-    pub fn metavar(mut self, mv: &'a str) -> Self {
-        self.metavar = Some(mv);
-        self
-    }
-    #[must_use]
-    pub fn help(mut self, h: &'a str) -> Self {
-        self.help = Some(h);
-        self
-    }
-    #[must_use]
-    pub fn env(mut self, name: &'a str) -> Self {
-        self.env = Some(name);
-        self
-    }
-    #[must_use]
-    pub fn default(mut self, val: impl Into<OsString>) -> Self {
-        self.default = Some(val.into());
-        self
-    }
-    #[must_use]
-    pub fn group(mut self, g: &'a str) -> Self {
-        self.group = Some(g);
-        self
-    }
-    #[must_use]
-    pub fn single(mut self) -> Self {
-        self.repeat = Repeat::Single;
-        self
-    }
-    #[must_use]
-    pub fn repeatable(mut self) -> Self {
-        self.repeat = Repeat::Many;
+
+    /// Set the short switch name, without the hyphen.
+    pub fn short(mut self, short: char) -> Self {
+        self.short = Some(short);
         self
     }
 
-    /// Value validator that returns a displayable error (converted into `Error::User`).
-    #[must_use]
-    pub fn validator<F, E>(mut self, v: F) -> Self
-    where
-        F: Fn(&OsStr) -> core::result::Result<(), E> + 'a,
-        E: core::fmt::Display,
-    {
-        self.validator = Some(Box::new(move |s| v(s).map_err(|e| crate::Error::User(e.to_string()))));
+    /// Set the long switch name, without the hyphens.
+    pub fn long(mut self, long: impl Into<String>) -> Self {
+        self.long = Some(long.into());
         self
     }
 
-    /// Value validator that returns a typed error (boxed into `Error::UserAny`).
-    #[must_use]
-    pub fn validator_try<F, E>(mut self, v: F) -> Self
-    where
-        F: Fn(&OsStr) -> core::result::Result<(), E> + 'a,
-        E: std::error::Error + Send + Sync + 'static,
-    {
-        self.validator = Some(Box::new(move |s| v(s).map_err(crate::Error::user)));
-        self
-    }
-
-    // --- getters (get_*; booleans use is_*) ---
-    #[must_use]
-    pub fn get_name(&self) -> &str {
-        self.name
-    }
-    #[must_use]
-    pub fn get_short(&self) -> Option<char> {
-        self.short
-    }
-    #[must_use]
-    pub fn get_long(&self) -> Option<&str> {
-        self.long
-    }
-    #[must_use]
-    pub fn get_metavar(&self) -> Option<&str> {
-        self.metavar
-    }
-    #[must_use]
-    pub fn get_help(&self) -> Option<&str> {
-        self.help
-    }
-    #[must_use]
-    pub fn get_env(&self) -> Option<&str> {
-        self.env
-    }
-    #[must_use]
-    pub fn get_default(&self) -> Option<&OsString> {
-        self.default.as_ref()
-    }
-    #[must_use]
-    pub fn get_group(&self) -> Option<&str> {
-        self.group
-    }
-    #[must_use]
-    pub fn is_value(&self) -> bool {
-        self.takes_value
-    }
-    #[must_use]
-    pub fn get_repeat(&self) -> Repeat {
-        self.repeat
-    }
-    #[must_use]
-    pub fn get_on_value(&self) -> Option<&OnValueFn<'a, Ctx>> {
-        self.on_value.as_deref()
-    }
-    #[must_use]
-    pub fn get_on_flag(&self) -> Option<&OnFlagFn<'a, Ctx>> {
-        self.on_flag.as_deref()
-    }
-    #[must_use]
-    pub fn get_validator(&self) -> Option<&ValueValidatorFn<'a>> {
-        self.validator.as_deref()
-    }
-}
-
-/// Positional cardinality.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PosCardinality {
-    One { required: bool },
-    Many,
-    Range { min: usize, max: usize },
-}
-
-/// Positional argument specification.
-pub struct PosSpec<'a, Ctx: ?Sized> {
-    name: &'a str,
-    help: Option<&'a str>,
-    card: PosCardinality,
-    on_value: Box<OnValueFn<'a, Ctx>>,
-    validator: Option<Box<ValueValidatorFn<'a>>>,
-}
-impl<'a, Ctx: ?Sized> PosSpec<'a, Ctx> {
-    pub fn new<F>(name: &'a str, cb: F) -> Self
-    where
-        F: Fn(&OsStr, &mut Ctx) + 'a,
-    {
-        Self {
-            name,
-            help: None,
-            card: PosCardinality::One { required: false },
-            on_value: Box::new(move |v, ctx| {
-                cb(v, ctx);
-                Ok(())
-            }),
-            validator: None,
-        }
-    }
-
-    pub fn new_try<F, E>(name: &'a str, cb: F) -> Self
-    where
-        F: Fn(&OsStr, &mut Ctx) -> core::result::Result<(), E> + 'a,
-        E: std::error::Error + Send + Sync + 'static,
-    {
-        Self {
-            name,
-            help: None,
-            card: PosCardinality::One { required: false },
-            on_value: Box::new(move |v, ctx| cb(v, ctx).map_err(crate::Error::user)),
-            validator: None,
-        }
-    }
-
-    // builders
-    #[must_use]
-    pub fn help(mut self, h: &'a str) -> Self {
-        self.help = Some(h);
-        self
-    }
-    #[must_use]
+    /// Require at least one occurrence or effective value.
     pub fn required(mut self) -> Self {
-        self.card = PosCardinality::One { required: true };
-        self
-    }
-    #[must_use]
-    pub fn many(mut self) -> Self {
-        self.card = PosCardinality::Many;
-        self
-    }
-    #[must_use]
-    pub fn range(mut self, min: usize, max: usize) -> Self {
-        self.card = PosCardinality::Range { min, max };
+        self.min = self.min.max(1);
         self
     }
 
-    /// Positional validator that returns a displayable error (converted into `Error::User`).
-    #[must_use]
-    pub fn validator<F, E>(mut self, v: F) -> Self
-    where
-        F: Fn(&OsStr) -> core::result::Result<(), E> + 'a,
-        E: core::fmt::Display,
-    {
-        self.validator = Some(Box::new(move |s| v(s).map_err(|e| crate::Error::User(e.to_string()))));
+    /// Set the environment fallback. Presence of the variable enables a flag.
+    pub fn env(mut self, name: impl Into<String>) -> Self {
+        self.env = Some(name.into());
         self
     }
 
-    /// Positional validator that returns a typed error (boxed into `Error::UserAny`).
-    #[must_use]
-    pub fn validator_try<F, E>(mut self, v: F) -> Self
-    where
-        F: Fn(&OsStr) -> core::result::Result<(), E> + 'a,
-        E: std::error::Error + Send + Sync + 'static,
-    {
-        self.validator = Some(Box::new(move |s| v(s).map_err(crate::Error::user)));
+    /// Set a fallback value for a value-taking switch.
+    pub fn default_value(mut self, value: impl Into<OsString>) -> Self {
+        self.default = Some(value.into());
         self
     }
 
-    // getters
-    #[must_use]
-    pub fn get_name(&self) -> &str {
-        self.name
+    /// Add this argument to a named group in the same command.
+    pub fn group(mut self, group: impl Into<String>) -> Self {
+        self.group = Some(group.into());
+        self
     }
-    #[must_use]
-    pub fn get_help(&self) -> Option<&str> {
-        self.help
-    }
-    #[must_use]
-    pub fn get_cardinality(&self) -> PosCardinality {
-        self.card
-    }
-    #[must_use]
-    pub fn is_required(&self) -> bool {
-        matches!(self.card, PosCardinality::One { required: true })
-            || matches!(self.card, PosCardinality::Range { min, .. } if min > 0)
-    }
-    #[must_use]
-    pub fn is_multiple(&self) -> bool {
-        !matches!(self.card, PosCardinality::One { .. })
-    }
-    #[must_use = "use the returned callback to process a positional value"]
-    pub fn get_on_value(&self) -> &OnValueFn<'a, Ctx> {
-        &*self.on_value
-    }
-    #[must_use]
-    pub fn get_validator(&self) -> Option<&ValueValidatorFn<'a>> {
-        self.validator.as_deref()
-    }
-}
 
-/// Group declaration.
-pub struct GroupDecl<'a> {
-    pub name: &'a str,
-    pub mode: GroupMode,
-}
+    /// Describe this argument in help.
+    pub fn help(mut self, help: impl Into<String>) -> Self {
+        self.help = help.into();
+        self
+    }
 
-/// Command specification.
-pub struct CmdSpec<'a, Ctx: ?Sized> {
-    name: &'a str,
-    help: Option<&'a str>,
-    aliases: Vec<&'a str>,
-    opts: Vec<OptSpec<'a, Ctx>>,
-    positionals: Vec<PosSpec<'a, Ctx>>,
-    subcommands: Vec<Self>,
-    groups: Vec<GroupDecl<'a>>,
-    validate_cmd: Option<Box<CmdValidatorFn<'a>>>,
-    handler: Option<Box<CmdHandlerFn<'a, Ctx>>>, // leaf command handler
-}
-impl<'a, Ctx: ?Sized> CmdSpec<'a, Ctx> {
-    #[must_use]
-    pub fn new(name: &'a str) -> Self {
-        Self {
-            name,
-            help: None,
-            aliases: Vec::new(),
-            opts: Vec::new(),
-            positionals: Vec::new(),
-            subcommands: Vec::new(),
-            groups: Vec::new(),
-            validate_cmd: None,
-            handler: None,
+    /// Set the value label used in help.
+    pub fn value_name(mut self, name: impl Into<String>) -> Self {
+        self.value_name = Some(name.into());
+        self
+    }
+
+    pub(crate) fn spelling(&self) -> String {
+        match (self.long.as_deref(), self.short) {
+            (Some(long), _) => format!("--{long}"),
+            (None, Some(short)) => format!("-{short}"),
+            (None, None) => self.id.clone(),
         }
     }
-    // builders
-    #[must_use]
-    pub fn help(mut self, s: &'a str) -> Self {
-        self.help = Some(s);
-        self
+}
+
+/// The number of distinct effective group members allowed.
+#[derive(Clone, Copy, Debug)]
+pub enum GroupMode {
+    /// At most one member.
+    Exclusive,
+    /// At least one member.
+    Required,
+    /// Exactly one member.
+    ExactlyOne,
+}
+
+/// A command specification. Building the specification has no parsing side effects.
+#[derive(Debug)]
+#[must_use]
+pub struct Command {
+    pub(crate) name: String,
+    pub(crate) aliases: Vec<String>,
+    pub(crate) arguments: Vec<Argument>,
+    pub(crate) children: Vec<Self>,
+    pub(crate) require_child: bool,
+    pub(crate) groups: Vec<(String, GroupMode)>,
+    pub(crate) description: String,
+    version: Option<String>,
+    author: Option<String>,
+}
+
+pub struct Builtin<'a> {
+    pub short: char,
+    pub long: &'static str,
+    pub kind: InformationKind,
+    pub text: &'a str,
+}
+
+impl Command {
+    /// Start a command with an explicit name.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            aliases: Vec::new(),
+            arguments: Vec::new(),
+            children: Vec::new(),
+            require_child: false,
+            groups: Vec::new(),
+            description: String::new(),
+            version: None,
+            author: None,
+        }
     }
-    #[must_use]
-    pub fn alias(mut self, a: &'a str) -> Self {
-        self.aliases.push(a);
-        self
-    }
-    #[must_use]
-    pub fn opt(mut self, o: OptSpec<'a, Ctx>) -> Self {
-        self.opts.push(o);
-        self
-    }
-    #[must_use]
-    pub fn pos(mut self, p: PosSpec<'a, Ctx>) -> Self {
-        self.positionals.push(p);
-        self
-    }
-    #[must_use]
-    pub fn subcmd(mut self, c: Self) -> Self {
-        self.subcommands.push(c);
-        self
-    }
-    #[must_use]
-    pub fn group(mut self, name: &'a str, mode: GroupMode) -> Self {
-        self.groups.push(GroupDecl { name, mode });
+
+    /// Set the description shown in help.
+    pub fn description(mut self, description: impl Into<String>) -> Self {
+        self.description = description.into();
         self
     }
 
-    /// Set per-command validator returning a displayable error (converted into `Error::User`).
-    #[must_use]
-    pub fn validator<F, E>(mut self, cb: F) -> Self
+    /// Enable `-V` and `--version` when the supplied version is nonempty.
+    pub fn version(mut self, version: impl Into<String>) -> Self {
+        self.version = nonempty(version.into());
+        self
+    }
+
+    /// Enable `-A` and `--author` when the supplied author is nonempty.
+    pub fn author(mut self, author: impl Into<String>) -> Self {
+        self.author = nonempty(author.into());
+        self
+    }
+
+    /// Add an alternate spelling to a subcommand.
+    pub fn alias(mut self, alias: impl Into<String>) -> Self {
+        self.aliases.push(alias.into());
+        self
+    }
+
+    /// Declare an argument in this scope.
+    pub fn arg(mut self, argument: Argument) -> Self {
+        self.arguments.push(argument);
+        self
+    }
+
+    /// Declare a child command.
+    pub fn subcommand(mut self, command: Self) -> Self {
+        self.children.push(command);
+        self
+    }
+
+    /// Require a child command to be selected.
+    pub fn require_subcommand(mut self) -> Self {
+        self.require_child = true;
+        self
+    }
+
+    /// Declare a group in this scope.
+    pub fn group(mut self, name: impl Into<String>, mode: GroupMode) -> Self {
+        self.groups.push((name.into(), mode));
+        self
+    }
+
+    /// Validate and parse an argument iterator excluding the executable name.
+    ///
+    /// # Errors
+    ///
+    /// Returns a diagnostic for invalid specifications or input.
+    pub fn try_parse_from<I, S>(&self, args: I) -> Result<Outcome<Matches<'_>>, Diagnostic>
     where
-        F: Fn(&crate::Matches) -> core::result::Result<(), E> + 'a,
-        E: core::fmt::Display,
+        I: IntoIterator<Item = S>,
+        S: Into<OsString>,
     {
-        self.validate_cmd = Some(Box::new(move |m| cb(m).map_err(|e| crate::Error::User(e.to_string()))));
-        self
+        self.validate(&self.name, true)?;
+        crate::parse::parse(self, args.into_iter().map(Into::into))
     }
 
-    /// Set per-command validator returning a typed error (boxed into `Error::UserAny`).
-    #[must_use]
-    pub fn validator_try<F, E>(mut self, cb: F) -> Self
-    where
-        F: Fn(&crate::Matches) -> core::result::Result<(), E> + 'a,
-        E: std::error::Error + Send + Sync + 'static,
-    {
-        self.validate_cmd = Some(Box::new(move |m| cb(m).map_err(crate::Error::user)));
-        self
+    pub(crate) fn builtins(&self) -> impl Iterator<Item = Builtin<'_>> {
+        [
+            cfg!(feature = "help").then_some(Builtin {
+                short: 'h',
+                long: "help",
+                kind: InformationKind::Help,
+                text: "",
+            }),
+            self.version.as_deref().map(|text| Builtin {
+                short: 'V',
+                long: "version",
+                kind: InformationKind::Version,
+                text,
+            }),
+            self.author.as_deref().map(|text| Builtin {
+                short: 'A',
+                long: "author",
+                kind: InformationKind::Author,
+                text,
+            }),
+        ]
+        .into_iter()
+        .flatten()
     }
 
-    /// Set a leaf command handler. Only the **selected leaf** handler is executed.
-    #[must_use]
-    pub fn handler<F>(mut self, cb: F) -> Self
-    where
-        F: Fn(&crate::Matches, &mut Ctx) + 'a,
-    {
-        self.handler = Some(Box::new(move |m, ctx| {
-            cb(m, ctx);
-            Ok(())
-        }));
-        self
+    fn validate(&self, path: &str, root: bool) -> Result<(), Diagnostic> {
+        let invalid = |message| Diagnostic::new(ErrorKind::InvalidSpecification, path, message);
+        if !valid_name(&self.name) || (root && !self.aliases.is_empty()) {
+            return Err(invalid("invalid command name or root alias"));
+        }
+        self.validate_arguments(path)?;
+        if self.require_child && self.children.is_empty() {
+            return Err(invalid("a subcommand is required but none are declared"));
+        }
+        let mut names = HashSet::new();
+        for child in &self.children {
+            for name in std::iter::once(&child.name).chain(&child.aliases) {
+                if !valid_name(name) || !names.insert(name) {
+                    return Err(invalid("invalid or duplicate subcommand name or alias").about(name));
+                }
+            }
+        }
+        for child in &self.children {
+            child.validate(&format!("{path} {}", child.name), false)?;
+        }
+        Ok(())
     }
 
-    /// Set a leaf command handler with a typed error (boxed into `Error::UserAny`).
-    #[must_use]
-    pub fn handler_try<F, E>(mut self, cb: F) -> Self
-    where
-        F: Fn(&crate::Matches, &mut Ctx) -> core::result::Result<(), E> + 'a,
-        E: std::error::Error + Send + Sync + 'static,
-    {
-        self.handler = Some(Box::new(move |m, ctx| cb(m, ctx).map_err(crate::Error::user)));
-        self
-    }
+    fn validate_arguments(&self, path: &str) -> Result<(), Diagnostic> {
+        let mut ids = HashSet::new();
+        let mut groups = HashSet::new();
+        let mut shorts = HashSet::new();
+        let mut longs = HashSet::new();
+        for builtin in self.builtins() {
+            shorts.insert(builtin.short);
+            longs.insert(builtin.long);
+        }
+        for (group, mode) in &self.groups {
+            if !valid_name(group) || !groups.insert(group) {
+                return Err(
+                    Diagnostic::new(ErrorKind::InvalidSpecification, path, "invalid or duplicate group").about(group)
+                );
+            }
+            let mut members = self.arguments.iter().filter(|arg| arg.group.as_ref() == Some(group)).peekable();
+            if members.peek().is_none() {
+                return Err(Diagnostic::new(ErrorKind::InvalidSpecification, path, "group has no members").about(group));
+            }
+            if matches!(mode, GroupMode::Exclusive | GroupMode::ExactlyOne)
+                && members.filter(|arg| arg.min > 0 || arg.default.is_some()).take(2).count() == 2
+            {
+                return Err(Diagnostic::new(
+                    ErrorKind::InvalidSpecification,
+                    path,
+                    "group has multiple mandatory members",
+                )
+                .about(group));
+            }
+        }
 
-    // getters
-    #[must_use]
-    pub fn get_name(&self) -> &str {
-        self.name
+        let mut unbounded = false;
+        for arg in &self.arguments {
+            let invalid = |message| Diagnostic::new(ErrorKind::InvalidSpecification, path, message).about(&arg.id);
+            if !valid_name(&arg.id) || !ids.insert(&arg.id) {
+                return Err(invalid("invalid or duplicate argument ID"));
+            }
+            if arg.group.as_ref().is_some_and(|group| !groups.contains(group)) {
+                return Err(invalid("argument belongs to an undeclared group"));
+            }
+            if arg.env.as_deref().is_some_and(|env| env.is_empty() || env.contains(['=', '\0'])) {
+                return Err(invalid("invalid environment variable name"));
+            }
+            if let Kind::Positional { max } = arg.kind {
+                if unbounded || max.is_some_and(|max| max == 0 || max < arg.min) {
+                    return Err(invalid("invalid positional range or positional follows an unbounded argument"));
+                }
+                if arg.short.is_some() || arg.long.is_some() || arg.env.is_some() || arg.default.is_some() {
+                    return Err(invalid("positionals cannot have switches, environment fallbacks, or defaults"));
+                }
+                unbounded = max.is_none();
+                continue;
+            }
+            if arg.short.is_none() && arg.long.is_none() {
+                return Err(invalid("switch requires a short or long name"));
+            }
+            if let Some(short) = arg.short {
+                if !short.is_ascii_alphabetic() || !shorts.insert(short) {
+                    return Err(invalid("invalid, reserved, or duplicate short switch").about(format!("-{short}")));
+                }
+            }
+            if let Some(long) = &arg.long {
+                if !valid_name(long) || !longs.insert(long) {
+                    return Err(invalid("invalid, reserved, or duplicate long switch").about(format!("--{long}")));
+                }
+            }
+            if matches!(arg.kind, Kind::Flag) && (arg.default.is_some() || arg.value_name.is_some()) {
+                return Err(invalid("flags cannot have a default or value name"));
+            }
+        }
+        Ok(())
     }
-    #[must_use]
-    pub fn get_help(&self) -> Option<&str> {
-        self.help
-    }
-    #[must_use]
-    pub fn get_aliases(&self) -> &[&'a str] {
-        &self.aliases
-    }
-    #[must_use]
-    pub fn get_opts(&self) -> &[OptSpec<'a, Ctx>] {
-        &self.opts
-    }
-    #[must_use]
-    pub fn get_positionals(&self) -> &[PosSpec<'a, Ctx>] {
-        &self.positionals
-    }
-    #[must_use]
-    pub fn get_subcommands(&self) -> &[Self] {
-        &self.subcommands
-    }
-    #[must_use]
-    pub fn get_groups(&self) -> &[GroupDecl<'a>] {
-        &self.groups
-    }
-    #[must_use]
-    pub fn get_validator(&self) -> Option<&CmdValidatorFn<'a>> {
-        self.validate_cmd.as_deref()
-    }
-    #[must_use]
-    pub fn get_handler(&self) -> Option<&CmdHandlerFn<'a, Ctx>> {
-        self.handler.as_deref()
-    }
-    #[must_use]
-    pub fn find_sub(&self, needle: &str) -> Option<&Self> {
-        self.subcommands.iter().find(|c| c.name == needle || c.aliases.contains(&needle))
+}
+
+fn valid_name(name: &str) -> bool {
+    name.starts_with(char::is_alphanumeric) && name.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+}
+
+fn nonempty(text: String) -> Option<String> {
+    (!text.trim().is_empty()).then_some(text)
+}
+
+impl Argument {
+    pub(crate) fn minimum_message(&self) -> String {
+        let mut message = String::from("missing required argument");
+        if self.min > 1 {
+            let _ = write!(message, ", expected at least {} values", self.min);
+        }
+        message
     }
 }

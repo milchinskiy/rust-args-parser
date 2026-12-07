@@ -22,14 +22,14 @@ dependencies = [
 
 [[package]]
 name = "rust-args-parser"
-version = "3.0.0"
+version = "4.0.0"
 dependencies = [
  "rust-args-parser-derive",
 ]
 
 [[package]]
 name = "rust-args-parser-derive"
-version = "0.2.0"
+version = "4.0.0"
 dependencies = [
  "proc-macro2",
  "quote",
