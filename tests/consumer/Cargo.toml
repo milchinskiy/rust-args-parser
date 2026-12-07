@@ -1,0 +1,13 @@
+[package]
+name = "metadata-consumer"
+version = "7.8.9"
+description = "Description from the consuming package"
+authors = ["Consumer One", "Consumer Two"]
+edition = "2021"
+rust-version = "1.74"
+publish = false
+
+[workspace]
+
+[dependencies]
+cli = { package = "rust-args-parser", path = "../..", features = ["derive"] }
